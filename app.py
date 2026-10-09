@@ -510,7 +510,7 @@ async function runDocumentScan(formId, fileId, resultId, buttonId, endpoint) {
             add("Risk level", report.risk_level); add("Risk score", String(report.risk_score) + " / 10"); add("Summary", report.summary);
             const wh = document.createElement("h3"); wh.textContent = "Warning signs"; card.append(wh);
             (report.warning_signs || []).forEach(w => { const p = document.createElement("p"); p.textContent = (w.title || "Warning") + ": " + (w.evidence || "") + " — " + (w.explanation || ""); card.append(p); });
-            add("Recommended actions", (report.recommended_actions || []).join("\n")); add("Limitations", report.limitations); add("Notice", payload.notice);
+            add("Recommended actions", (report.recommended_actions || []).join("\\n")); add("Limitations", report.limitations); add("Notice", payload.notice);
             output.replaceChildren(card);
             offerCertInDraft(payload.scan_type || "File scan", payload.scanned_content || file.name, report);
         } catch (e) { output.textContent = "Could not connect. Please retry."; }
