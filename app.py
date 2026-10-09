@@ -145,11 +145,7 @@ def home():
                 <h2>QR Code Security Scanner</h2>
                 <p>Upload a QR-code image to decode and assess its contents. The destination will not be opened.</p>
                 <form id="qrForm">
-                    <label for="qrApiKey">Gemini API key</label>
-                    <input id="qrApiKey" type="password"
-                        placeholder="Paste your Gemini API key"
-                        autocomplete="off" required>
-
+                    <p class="note">Use the same Gemini API key entered above.</p>
                     <label for="qrImage">QR-code image (PNG, JPG, or WEBP)</label>
                     <input id="qrImage" type="file"
                         accept="image/png,image/jpeg,image/webp" required>
@@ -312,13 +308,11 @@ form.addEventListener("submit", async function(event) {
     } catch (error) {
         result.textContent = "Could not connect. Please try again.";
     } finally {
-        apiKeyInput.value = "";
         button.disabled = false;
     }
 });
 
 const qrForm = document.getElementById("qrForm");
-const qrApiKeyInput = document.getElementById("qrApiKey");
 const qrImageInput = document.getElementById("qrImage");
 const qrResult = document.getElementById("qrResult");
 const qrSubmitButton = document.getElementById("qrSubmitButton");
@@ -326,11 +320,13 @@ const qrSubmitButton = document.getElementById("qrSubmitButton");
 qrForm.addEventListener("submit", async function(event) {
     event.preventDefault();
 
-    const apiKey = qrApiKeyInput.value.trim();
+    const apiKey = apiKeyInput.value.trim();
     const image = qrImageInput.files[0];
 
     if (!apiKey || !image) {
-        qrResult.textContent = "Enter your API key and select a QR image.";
+        qrResult.textContent = !apiKey
+            ? "Enter your Gemini API key in the field above, then select a QR image."
+            : "Select a QR image to scan.";
         return;
     }
 
@@ -406,7 +402,6 @@ qrForm.addEventListener("submit", async function(event) {
     } catch (error) {
         qrResult.textContent = "Could not connect. Please try again.";
     } finally {
-        qrApiKeyInput.value = "";
         qrSubmitButton.disabled = false;
     }
 });
