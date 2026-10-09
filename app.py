@@ -250,22 +250,31 @@ def home():
             })
         });
 
-        const data = await response.json();
+        const responseText = await response.text();
+        let data;
+        try {
+            data = JSON.parse(responseText);
+        } catch (parseError) {
+            throw new Error(
+                "The server returned an unexpected response (HTTP " +
+                response.status + "). Check the Render logs."
+            );
+        }
 
         if (!response.ok) {
             result.textContent = data.error || "Analysis failed.";
             return;
         }
 
-        const report = data.analysis;
-        const score = Number(report.risk_score);
+        const report = data && data.analysis;
+        const score = Number(report && report.risk_score);
 
         if (
             !report ||
             !Number.isFinite(score) ||
             score < 0 || score > 10
         ) {
-            result.textContent = "The analysis response was invalid.";
+            result.textContent = "The server response did not contain a valid analysis report.";
             return;
         }
 
@@ -373,7 +382,10 @@ def home():
         offerCertInDraft("Email scan", email, report);
 
     } catch (error) {
-        result.textContent = "Could not connect. Please try again.";
+        console.error("Email analysis request failed:", error);
+        result.textContent = error && error.message
+            ? error.message
+            : "Email analysis failed. Please retry and check the browser console or Render logs.";
     } finally {
         button.disabled = false;
     }
@@ -646,7 +658,14 @@ EMAIL TO ANALYZE:
         
         import json
 
-        analysis = json.loads(response.text)
+        raw_text = (response.text or "").strip()
+        # Gemini may occasionally wrap JSON in Markdown code fences.
+        if raw_text.startswith("```"):
+            raw_text = raw_text.split("\n", 1)[-1]
+            if raw_text.endswith("```"):
+                raw_text = raw_text[:-3].strip()
+
+        analysis = json.loads(raw_text)
 
         score = float(analysis["risk_score"])
         if not 0 <= score <= 10:
