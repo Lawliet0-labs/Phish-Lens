@@ -196,16 +196,39 @@ EMAIL TO ANALYZE:
             )
         })
 
-    except Exception:
-        # Do not return or log exception details, which could expose
-        # sensitive request or provider information.
+    except Exception as exc:
+        error_text = str(exc).lower()
+        error_type = type(exc).__name__
+
+        if any(word in error_text for word in [
+            "api_key_invalid", "invalid api key",
+            "unauthorized", "authentication", "401"
+        ]):
+            message = "API key or authentication problem."
+
+        elif any(word in error_text for word in [
+            "quota", "429", "rate limit", "resource_exhausted"
+        ]):
+            message = "API quota or rate limit problem."
+
+        elif any(word in error_text for word in [
+            "404", "not found", "model"
+        ]):
+            message = "Model unavailable or model name problem."
+
+        elif any(word in error_text for word in [
+            "permission", "403", "forbidden"
+        ]):
+            message = "API permission or access problem."
+
+        else:
+            message = "Other Gemini API error. Check Render logs."
+
+        app.logger.error(
+            "Gemini request failed; error type: %s", error_type
+        )
+
         return jsonify({
-            "error": (
-                "AI analysis failed. Check your API key, available quota, "
-                "model access, and try again."
-            )
+            "error": message,
+            "error_type": error_type
         }), 502
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=10000)
