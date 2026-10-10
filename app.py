@@ -1,67 +1,11 @@
-
 import json
-import os
-import re
-import secrets
-from datetime import datetime, timezone
-from urllib.parse import urlparse
-
 import cv2
 import numpy as np
-import requests
 from flask import Flask, request, jsonify
-from flask_login import LoginManager, UserMixin, current_user, login_user, logout_user, login_required
-from flask_sqlalchemy import SQLAlchemy
-from werkzeug.security import generate_password_hash, check_password_hash
 from google import genai
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL", "sqlite:///phishguard_local.db").replace("postgres://", "postgresql://", 1)
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE", "true").lower() == "true"
-app.config["REMEMBER_COOKIE_HTTPONLY"] = True
-app.config["REMEMBER_COOKIE_SECURE"] = app.config["SESSION_COOKIE_SECURE"]
-
-# PostgreSQL on Render; SQLite is only a convenient local-development fallback.
-db = SQLAlchemy(app)
-login_manager = LoginManager(app)
-login_manager.login_view = None
-
-class User(UserMixin, db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    email = db.Column(db.String(254), unique=True, nullable=False, index=True)
-    password_hash = db.Column(db.String(255), nullable=False)
-    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-    reports = db.relationship("ScanReport", backref="owner", lazy=True, cascade="all, delete-orphan")
-
-class ScanReport(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False, index=True)
-    scan_type = db.Column(db.String(40), nullable=False)
-    risk_score = db.Column(db.Float, nullable=True)
-    risk_level = db.Column(db.String(20), nullable=True)
-    summary = db.Column(db.Text, nullable=True)
-    report_json = db.Column(db.Text, nullable=False)
-    domain_checks_json = db.Column(db.Text, nullable=False, default="[]")
-    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), index=True)
-
-@login_manager.user_loader
-def load_user(user_id):
-    try:
-        return db.session.get(User, int(user_id))
-    except (TypeError, ValueError):
-        return None
-
-with app.app_context():
-    db.create_all()
-
-EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
-URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'\])}]+", re.IGNORECASE)
-
+app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024  # Allow QR images up to about 5 MB plus form data
 
 
 @app.route("/")
@@ -305,22 +249,31 @@ def home():
             })
         });
 
-        const data = await response.json();
+        const responseText = await response.text();
+        let data;
+        try {
+            data = JSON.parse(responseText);
+        } catch (parseError) {
+            throw new Error(
+                "The server returned an unexpected response (HTTP " +
+                response.status + "). Check the Render logs."
+            );
+        }
 
         if (!response.ok) {
             result.textContent = data.error || "Analysis failed.";
             return;
         }
 
-        const report = data.analysis;
-        const score = Number(report.risk_score);
+        const report = data && data.analysis;
+        const score = Number(report && report.risk_score);
 
         if (
             !report ||
             !Number.isFinite(score) ||
             score < 0 || score > 10
         ) {
-            result.textContent = "The analysis response was invalid.";
+            result.textContent = "The server response did not contain a valid analysis report.";
             return;
         }
 
@@ -428,7 +381,10 @@ def home():
         offerCertInDraft("Email scan", email, report);
 
     } catch (error) {
-        result.textContent = "Could not connect. Please try again.";
+        console.error("Email analysis request failed:", error);
+        result.textContent = error && error.message
+            ? error.message
+            : "Email analysis failed. Please retry and check the browser console or Render logs.";
     } finally {
         button.disabled = false;
     }
@@ -553,7 +509,7 @@ async function runDocumentScan(formId, fileId, resultId, buttonId, endpoint) {
             add("Risk level", report.risk_level); add("Risk score", String(report.risk_score) + " / 10"); add("Summary", report.summary);
             const wh = document.createElement("h3"); wh.textContent = "Warning signs"; card.append(wh);
             (report.warning_signs || []).forEach(w => { const p = document.createElement("p"); p.textContent = (w.title || "Warning") + ": " + (w.evidence || "") + " — " + (w.explanation || ""); card.append(p); });
-            add("Recommended actions", (report.recommended_actions || []).join("\n")); add("Limitations", report.limitations); add("Notice", payload.notice);
+            add("Recommended actions", (report.recommended_actions || []).join("\\n")); add("Limitations", report.limitations); add("Notice", payload.notice);
             output.replaceChildren(card);
             offerCertInDraft(payload.scan_type || "File scan", payload.scanned_content || file.name, report);
         } catch (e) { output.textContent = "Could not connect. Please retry."; }
@@ -701,7 +657,14 @@ EMAIL TO ANALYZE:
         
         import json
 
-        analysis = json.loads(response.text)
+        raw_text = (response.text or "").strip()
+        # Gemini may occasionally wrap JSON in Markdown code fences.
+        if raw_text.startswith("```"):
+            raw_text = raw_text.split("\n", 1)[-1]
+            if raw_text.endswith("```"):
+                raw_text = raw_text[:-3].strip()
+
+        analysis = json.loads(raw_text)
 
         score = float(analysis["risk_score"])
         if not 0 <= score <= 10:
@@ -709,14 +672,10 @@ EMAIL TO ANALYZE:
 
         analysis["risk_score"] = round(score, 1)
 
-        domain_checks = check_domains_in_text(email)
-        save_scan_report("Email scan", analysis, domain_checks)
         return jsonify({
             "analysis": analysis,
-            "domain_checks": domain_checks,
             "notice": (
                 "AI-estimated phishing risk, not a CVSS score. "
-                "Domain age is only one signal; old domains can also be compromised. "
                 "This result is not a guarantee of safety."
             )
         })
@@ -867,9 +826,7 @@ def analyze_pdf():
         if not text_content.strip(): return jsonify({"error": "No extractable text found. Scanned PDFs need OCR, which is not included yet."}), 400
         text_content = text_content[:18000]
         report = _analyze_file_content(api_key, text_content, "PDF document")
-        domain_checks = check_domains_in_text(text_content)
-        save_scan_report("PDF scan", report, domain_checks)
-        return jsonify({"analysis": report, "scan_type": "PDF scan", "scanned_content": text_content[:4000], "domain_checks": domain_checks, "notice": "AI assessment of extracted PDF text only; embedded files, scripts, and malware were not executed or fully scanned."})
+        return jsonify({"analysis": report, "scan_type": "PDF scan", "scanned_content": text_content[:4000], "notice": "AI assessment of extracted PDF text only; embedded files, scripts, and malware were not executed or fully scanned."})
     except Exception as exc:
         app.logger.error("PDF analysis failed; error type: %s", type(exc).__name__)
         return jsonify({"error": "PDF analysis failed. Check file content and API configuration."}), 502
@@ -903,9 +860,7 @@ def analyze_image():
         if not 0 <= score <= 10: raise ValueError("Invalid risk score")
         report["risk_score"] = round(score, 1)
         if report.get("risk_level") not in ("High", "Medium", "Low"): report["risk_level"] = "High" if score > 7 else "Medium" if score > 4 else "Low"
-        domain_checks = []
-        save_scan_report("Image scan", report, domain_checks)
-        return jsonify({"analysis": report, "scan_type": "Image scan", "scanned_content": "Uploaded image: " + uploaded.filename[:150], "domain_checks": domain_checks, "notice": "AI visual assessment only; this is not a malware scan and cannot guarantee safety."})
+        return jsonify({"analysis": report, "scan_type": "Image scan", "scanned_content": "Uploaded image: " + uploaded.filename[:150], "notice": "AI visual assessment only; this is not a malware scan and cannot guarantee safety."})
     except Exception as exc:
         app.logger.error("Image analysis failed; error type: %s", type(exc).__name__)
         return jsonify({"error": "Image analysis failed. Check API configuration and supported model capabilities."}), 502
@@ -984,13 +939,10 @@ Decoded QR content (untrusted):
             raise ValueError("Invalid risk score")
         analysis["risk_score"] = round(score, 1)
 
-        domain_checks = check_domains_in_text(decoded_text)
-        save_scan_report("QR-code scan", analysis, domain_checks)
         return jsonify({
             "decoded_content": decoded_text[:4000],
             "analysis": analysis,
-            "domain_checks": domain_checks,
-            "notice": "AI-estimated risk, not a guarantee of safety. The destination was not opened. Domain age is only one signal."
+            "notice": "AI-estimated risk, not a guarantee of safety. The destination was not opened."
         })
 
     except json.JSONDecodeError:
@@ -998,220 +950,3 @@ Decoded QR content (untrusted):
     except Exception as exc:
         app.logger.error("QR analysis failed; error type: %s", type(exc).__name__)
         return jsonify({"error": "QR analysis failed. Check API configuration and server logs."}), 502
-
-
-# ---------------- Threat Vault and domain-age checker ----------------
-def normalize_domain_input(value):
-    """Return a normalized hostname without opening the supplied URL."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip()[:2048]
-    if not value:
-        return None
-    candidate = value if "://" in value else "https://" + value
-    try:
-        parsed = urlparse(candidate)
-        host = (parsed.hostname or "").rstrip(".").lower()
-    except ValueError:
-        return None
-    if not host or len(host) > 253 or "." not in host:
-        return None
-    if host == "localhost" or re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
-        return None
-    if not re.fullmatch(r"[a-z0-9.-]+", host) or ".." in host or host.startswith(".") or host.endswith("."):
-        return None
-    return host
-
-
-def rdap_lookup_domain(host):
-    """Try the exact hostname, then parent domains; make bounded RDAP-only requests."""
-    labels = host.split(".")
-    # Avoid querying a public suffix by requiring at least two labels.
-    candidates = [".".join(labels[i:]) for i in range(max(0, len(labels) - 3), len(labels) - 1)]
-    candidates = list(dict.fromkeys(candidates))
-    for domain in candidates:
-        try:
-            response = requests.get(
-                "https://rdap.org/domain/" + domain,
-                headers={"Accept": "application/rdap+json", "User-Agent": "PhishGuardAI/1.0 security-research"},
-                timeout=(3, 5), allow_redirects=True,
-            )
-            if response.status_code != 200:
-                continue
-            payload = response.json()
-            created = None
-            for event in payload.get("events", []):
-                if str(event.get("eventAction", "")).lower() in ("registration", "registered", "creation"):
-                    created = event.get("eventDate")
-                    break
-            if not created:
-                return {"domain": domain, "queried_host": host, "available": True, "registration_date": None, "age_days": None, "newly_registered": None, "message": "RDAP returned domain information but no registration date."}
-            try:
-                created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-                if created_dt.tzinfo is None:
-                    created_dt = created_dt.replace(tzinfo=timezone.utc)
-                age_days = max(0, (datetime.now(timezone.utc) - created_dt.astimezone(timezone.utc)).days)
-            except (TypeError, ValueError):
-                age_days = None
-            return {
-                "domain": domain,
-                "queried_host": host,
-                "available": True,
-                "registration_date": created,
-                "age_days": age_days,
-                "newly_registered": age_days is not None and age_days < 30,
-                "message": ("Recently registered domain: treat with extra caution." if age_days is not None and age_days < 30 else "Registration age is a clue, not proof of trustworthiness.") if age_days is not None else "Registration date could not be interpreted.",
-            }
-        except (requests.RequestException, ValueError, TypeError) as exc:
-            app.logger.info("RDAP lookup unavailable for a domain candidate (%s)", type(exc).__name__)
-            continue
-    return {"domain": host, "queried_host": host, "available": False, "registration_date": None, "age_days": None, "newly_registered": None, "message": "Registration data was unavailable. This does not mean the domain is safe or malicious."}
-
-
-def check_domains_in_text(text_value, limit=5):
-    if not isinstance(text_value, str) or not text_value:
-        return []
-    domains = []
-    for raw_url in URL_RE.findall(text_value):
-        domain = normalize_domain_input(raw_url.rstrip(".,;:"))
-        if domain and domain not in domains:
-            domains.append(domain)
-        if len(domains) >= limit:
-            break
-    results = []
-    for domain in domains:
-        results.append(rdap_lookup_domain(domain))
-    return results
-
-
-def save_scan_report(scan_type, analysis, domain_checks=None):
-    """Persist reports only for a signed-in user; never stores API keys."""
-    if not current_user.is_authenticated or not isinstance(analysis, dict):
-        return
-    try:
-        score = float(analysis.get("risk_score"))
-    except (TypeError, ValueError):
-        score = None
-    report = ScanReport(
-        user_id=current_user.id,
-        scan_type=str(scan_type)[:40],
-        risk_score=score,
-        risk_level=str(analysis.get("risk_level", "Unknown"))[:20],
-        summary=str(analysis.get("summary", ""))[:4000],
-        report_json=json.dumps(analysis, ensure_ascii=False)[:30000],
-        domain_checks_json=json.dumps(domain_checks or [], ensure_ascii=False)[:12000],
-    )
-    db.session.add(report)
-    db.session.commit()
-
-
-@app.route("/api/register", methods=["POST"])
-def register_account():
-    data = request.get_json(silent=True) or {}
-    email = data.get("email", "")
-    password = data.get("password", "")
-    if not isinstance(email, str) or not EMAIL_RE.fullmatch(email.strip()):
-        return jsonify({"error": "Enter a valid email address."}), 400
-    email = email.strip().lower()
-    if len(email) > 254:
-        return jsonify({"error": "Email address is too long."}), 400
-    if not isinstance(password, str) or len(password) < 12 or len(password) > 256:
-        return jsonify({"error": "Use a password between 12 and 256 characters."}), 400
-    if User.query.filter_by(email=email).first():
-        return jsonify({"error": "An account with that email already exists."}), 409
-    user = User(email=email, password_hash=generate_password_hash(password, method="scrypt"))
-    db.session.add(user)
-    db.session.commit()
-    login_user(user, remember=False, fresh=True)
-    return jsonify({"message": "Account created and signed in.", "user": {"id": user.id, "email": user.email}}), 201
-
-
-@app.route("/api/login", methods=["POST"])
-def login_account():
-    data = request.get_json(silent=True) or {}
-    email = data.get("email", "")
-    password = data.get("password", "")
-    if not isinstance(email, str) or not isinstance(password, str):
-        return jsonify({"error": "Enter your email and password."}), 400
-    user = User.query.filter_by(email=email.strip().lower()).first()
-    if not user or not check_password_hash(user.password_hash, password):
-        return jsonify({"error": "Invalid email or password."}), 401
-    login_user(user, remember=False, fresh=True)
-    return jsonify({"message": "Signed in.", "user": {"id": user.id, "email": user.email}})
-
-
-@app.route("/api/logout", methods=["POST"])
-@login_required
-def logout_account():
-    logout_user()
-    return jsonify({"message": "Signed out."})
-
-
-@app.route("/api/me", methods=["GET"])
-def current_account():
-    if not current_user.is_authenticated:
-        return jsonify({"authenticated": False}), 200
-    return jsonify({"authenticated": True, "user": {"id": current_user.id, "email": current_user.email}})
-
-
-@app.route("/api/domain-age", methods=["POST"])
-def manual_domain_age():
-    data = request.get_json(silent=True) or {}
-    supplied = data.get("domain", "")
-    domain = normalize_domain_input(supplied)
-    if not domain:
-        return jsonify({"error": "Enter a valid domain or URL, such as example.com."}), 400
-    result = rdap_lookup_domain(domain)
-    if current_user.is_authenticated:
-        save_scan_report("Domain age check", {"risk_level": "Not assessed", "risk_score": None, "summary": "Manual domain registration-age lookup."}, [result])
-    return jsonify({"result": result, "notice": "RDAP registration data can be missing or inaccurate. Domain age alone cannot establish whether a site is safe."})
-
-
-@app.route("/api/vault", methods=["GET"])
-@login_required
-def list_vault_reports():
-    try:
-        limit = min(max(int(request.args.get("limit", "50")), 1), 100)
-    except ValueError:
-        limit = 50
-    reports = ScanReport.query.filter_by(user_id=current_user.id).order_by(ScanReport.created_at.desc()).limit(limit).all()
-    return jsonify({"reports": [{
-        "id": report.id,
-        "scan_type": report.scan_type,
-        "risk_score": report.risk_score,
-        "risk_level": report.risk_level,
-        "summary": report.summary,
-        "domain_checks": json.loads(report.domain_checks_json or "[]"),
-        "created_at": report.created_at.isoformat() if report.created_at else None,
-    } for report in reports]})
-
-
-@app.route("/api/vault/<int:report_id>", methods=["GET"])
-@login_required
-def get_vault_report(report_id):
-    # Filtering by both ID and current user's ID prevents cross-account access.
-    report = ScanReport.query.filter_by(id=report_id, user_id=current_user.id).first_or_404()
-    return jsonify({
-        "id": report.id,
-        "scan_type": report.scan_type,
-        "risk_score": report.risk_score,
-        "risk_level": report.risk_level,
-        "summary": report.summary,
-        "analysis": json.loads(report.report_json),
-        "domain_checks": json.loads(report.domain_checks_json or "[]"),
-        "created_at": report.created_at.isoformat() if report.created_at else None,
-    })
-
-
-@app.route("/api/vault/<int:report_id>", methods=["DELETE"])
-@login_required
-def delete_vault_report(report_id):
-    report = ScanReport.query.filter_by(id=report_id, user_id=current_user.id).first_or_404()
-    db.session.delete(report)
-    db.session.commit()
-    return jsonify({"message": "Report deleted."})
-
-
-@app.route("/health", methods=["GET"])
-def health_check():
-    return jsonify({"status": "ok"})
