@@ -1,3 +1,4 @@
+
 import json
 import cv2
 import numpy as np
@@ -6,6 +7,35 @@ from google import genai
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024  # Allow QR images up to about 5 MB plus form data
+
+
+def parse_model_json(text):
+    """Parse a JSON object from a model response, including common fence/preamble variants."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("The AI returned an empty response.")
+
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # Some model responses include a short preamble or trailing text.
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("The AI response did not contain a JSON report.")
+        parsed = json.loads(cleaned[start:end + 1])
+
+    if not isinstance(parsed, dict):
+        raise ValueError("The AI response was not a JSON object.")
+    return parsed
 
 
 @app.route("/")
@@ -240,14 +270,19 @@ def home():
     button.disabled = true;
 
     try {
-        const response = await fetch("/analyze", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                api_key: apiKey,
-                email: email
-            })
-        });
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 90000);
+        let response;
+        try {
+            response = await fetch("/analyze", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ api_key: apiKey, email: email }),
+                signal: controller.signal
+            });
+        } finally {
+            clearTimeout(timeoutId);
+        }
 
         const responseText = await response.text();
         let data;
@@ -382,9 +417,13 @@ def home():
 
     } catch (error) {
         console.error("Email analysis request failed:", error);
-        result.textContent = error && error.message
-            ? error.message
-            : "Email analysis failed. Please retry and check the browser console or Render logs.";
+        if (error && error.name === "AbortError") {
+            result.textContent = "Analysis timed out after 90 seconds. The AI service may be slow; please try again.";
+        } else {
+            result.textContent = error && error.message
+                ? error.message
+                : "Email analysis failed. Please retry.";
+        }
     } finally {
         button.disabled = false;
     }
@@ -509,7 +548,7 @@ async function runDocumentScan(formId, fileId, resultId, buttonId, endpoint) {
             add("Risk level", report.risk_level); add("Risk score", String(report.risk_score) + " / 10"); add("Summary", report.summary);
             const wh = document.createElement("h3"); wh.textContent = "Warning signs"; card.append(wh);
             (report.warning_signs || []).forEach(w => { const p = document.createElement("p"); p.textContent = (w.title || "Warning") + ": " + (w.evidence || "") + " — " + (w.explanation || ""); card.append(p); });
-            add("Recommended actions", (report.recommended_actions || []).join("\\n")); add("Limitations", report.limitations); add("Notice", payload.notice);
+            add("Recommended actions", (report.recommended_actions || []).join("\n")); add("Limitations", report.limitations); add("Notice", payload.notice);
             output.replaceChildren(card);
             offerCertInDraft(payload.scan_type || "File scan", payload.scanned_content || file.name, report);
         } catch (e) { output.textContent = "Could not connect. Please retry."; }
@@ -657,20 +696,21 @@ EMAIL TO ANALYZE:
         
         import json
 
-        raw_text = (response.text or "").strip()
-        # Gemini may occasionally wrap JSON in Markdown code fences.
-        if raw_text.startswith("```"):
-            raw_text = raw_text.split("\n", 1)[-1]
-            if raw_text.endswith("```"):
-                raw_text = raw_text[:-3].strip()
+        analysis = parse_model_json(response.text)
 
-        analysis = json.loads(raw_text)
-
+        if "risk_score" not in analysis:
+            raise ValueError("The AI report did not include risk_score.")
         score = float(analysis["risk_score"])
         if not 0 <= score <= 10:
             raise ValueError("Invalid risk score")
 
         analysis["risk_score"] = round(score, 1)
+        if analysis.get("risk_level") not in ("High", "Medium", "Low"):
+            analysis["risk_level"] = "High" if score >= 7 else "Medium" if score >= 4 else "Low"
+        if not isinstance(analysis.get("warning_signs"), list):
+            analysis["warning_signs"] = []
+        if not isinstance(analysis.get("recommended_actions"), list):
+            analysis["recommended_actions"] = []
 
         return jsonify({
             "analysis": analysis,
@@ -683,6 +723,15 @@ EMAIL TO ANALYZE:
     except Exception as exc:
         error_text = str(exc).lower()
         error_type = type(exc).__name__
+
+        if isinstance(exc, (json.JSONDecodeError, ValueError)) and (
+            "json" in error_text or "response" in error_text or "risk_score" in error_text or "invalid risk score" in error_text
+        ):
+            app.logger.warning("Email analysis returned an invalid report (%s).", error_type)
+            return jsonify({
+                "error": "The AI response could not be read as a valid report. Please retry.",
+                "error_type": "InvalidAIResponse"
+            }), 502
 
         if any(word in error_text for word in [
             "api_key_invalid", "invalid api key",
