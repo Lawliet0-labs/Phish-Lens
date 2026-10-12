@@ -1,6 +1,0 @@
-Flask
-gunicorn
-google-genai
-opencv-python-headless
-numpy
-pypdf
