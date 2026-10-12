@@ -1,0 +1,25 @@
+[project]
+name = "PhishLens AI Analyzer"
+
+[ai]
+required = true
+description = "PhishLens runs independent Gemini and GPT-family phishing assessments in parallel. Configure supported provider keys in Hatchable Setup."
+
+[[secret]]
+name = "GOOGLE_SAFE_BROWSING_API_KEY"
+required = false
+description = "Optional server-side Google Safe Browsing API key for URL reputation checks."
+
+[[secret]]
+name = "CLAMAV_REST_URL"
+required = false
+description = "Optional HTTPS endpoint for a trusted ClamAV REST adapter that accepts multipart POST field file and returns JSON with an explicit clean/infected verdict."
+
+[[secret]]
+name = "CLAMAV_REST_API_KEY"
+required = false
+description = "Optional bearer token for the configured ClamAV REST adapter."
+
+[auth]
+enabled = true
+providers = ["email"]
